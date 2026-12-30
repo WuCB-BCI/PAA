@@ -1,4 +1,4 @@
-# Boundary-Aware Prototype-driven Adversarial Alignment for Cross-Corpus EEG Emotion Recognition (+++The code is not final, we will update it soon+++)
+# Boundary-Aware Prototype-driven Adversarial Alignment for Cross-Corpus EEG Emotion Recognition
 ###   Guangli Li, [Canbiao Wu](https://github.com/WuCB-BCI ""), Na Tian, Li Zhang* , and Zhen Liang*
 # Installation
 *   Python 3.8
