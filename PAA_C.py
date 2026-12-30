@@ -14,8 +14,10 @@ class PAA_C(object):
         self.filtered_classes = []
         self.threshold = threshold
         self.class_num_min = 2
-        self.cluster_label = np.zeros(num_classes)
-        self.P_tar = torch.zeros(num_classes, 64)
+        # 修复：初始类别一一对应，后续只用源域生成映射。
+        self.cluster_label = np.arange(num_classes)
+        self.P_tar = torch.zeros(num_classes, hidden_2)
+
         # self.U = nn.Parameter(torch.randn(low_rank, hidden_2), requires_grad=True)
         # self.V = nn.Parameter(torch.randn(low_rank, hidden_2), requires_grad=True)
         # self.stored_mat = torch.matmul(self.V, self.P_tar.T)
@@ -48,12 +50,12 @@ class PAA_C(object):
 
         patch = {}
         gammas = {}
-        gammas['st'] = torch.zeros_like(dist['st'], requires_grad=False).cuda()
+        gammas['st'] = torch.zeros_like(dist['st'])  # 修复：新张量跟随输入设备
         gammas['ss'] = [] 
         gammas['tt'] = [] 
         for c in range(num_classes):
-            gammas['ss'] += [torch.zeros([num_classes], requires_grad=False).cuda()]
-            gammas['tt'] += [torch.zeros([num_classes], requires_grad=False).cuda()]
+            gammas['ss'] += [dist['st'].new_zeros(num_classes)]
+            gammas['tt'] += [dist['st'].new_zeros(num_classes)]
 
         source_start = source_end = 0
         for ns in range(num_classes):
@@ -80,13 +82,12 @@ class PAA_C(object):
 
     def compute_kernel_dist(self, dist, gamma, kernel_num, kernel_mul):
 
-
         base_gamma = gamma / (kernel_mul ** (kernel_num // 2))
         gamma_list = [base_gamma * (kernel_mul**i) for i in range(kernel_num)]
-        gamma_tensor = torch.stack(gamma_list, dim=0).cuda()
+        gamma_tensor = torch.stack(gamma_list, dim=0)
 
         eps = 1e-5
-        gamma_mask = (gamma_tensor < eps).type(torch.cuda.FloatTensor)
+        gamma_mask = (gamma_tensor < eps).float()
         gamma_tensor = (1.0 - gamma_mask) * gamma_tensor + gamma_mask * eps 
         gamma_tensor = gamma_tensor.detach()
 
@@ -94,8 +95,8 @@ class PAA_C(object):
             dist = dist.unsqueeze(0)
 
         dist = dist / gamma_tensor
-        upper_mask = (dist > 1e5).type(torch.cuda.FloatTensor).detach()
-        lower_mask = (dist < 1e-5).type(torch.cuda.FloatTensor).detach()
+        upper_mask = (dist > 1e5).float().detach()
+        lower_mask = (dist < 1e-5).float().detach()
         normal_mask = 1.0 - upper_mask - lower_mask
         dist = normal_mask * dist + upper_mask * 1e5 + lower_mask * 1e-5
         kernel_val = torch.sum(torch.exp(-1.0 * dist), dim=0)
@@ -127,7 +128,7 @@ class PAA_C(object):
         assert(len(nums_row) == len(nums_col))
         num_classes = len(nums_row)
 
-        mean_tensor = torch.zeros([num_classes, num_classes]).cuda()
+        mean_tensor = dist.new_zeros((num_classes, num_classes))
         row_start = row_end = 0
         for row in range(num_classes):
             row_start = row_end
@@ -180,7 +181,6 @@ class PAA_C(object):
             dist['ss'] = self.split_classwise(dist['ss'], nums_S)
             dist['tt'] = self.split_classwise(dist['tt'], nums_T)
 
-
             dist_layers += [dist]
 
             gamma_layers += [self.patch_gamma_estimation(nums_S, nums_T, dist)]
@@ -190,7 +190,6 @@ class PAA_C(object):
             for c in range(num_classes):
                 gamma_layers[i]['ss'][c] = gamma_layers[i]['ss'][c].view(num_classes, 1, 1)
                 gamma_layers[i]['tt'][c] = gamma_layers[i]['tt'][c].view(num_classes, 1, 1)
-
 
         kernel_dist_st = self.kernel_layer_aggregation(dist_layers, gamma_layers, 'st')
         kernel_dist_st = self.patch_mean(nums_S, nums_T, kernel_dist_st)
@@ -205,17 +204,14 @@ class PAA_C(object):
         kernel_dist_ss = torch.stack(kernel_dist_ss, dim=0)
         kernel_dist_tt = torch.stack(kernel_dist_tt, dim=0).transpose(1, 0)
 
-
-
         mmds = kernel_dist_ss + kernel_dist_tt - 2 * kernel_dist_st
         intra_mmds = torch.diag(mmds, 0)
         intra = torch.sum(intra_mmds) / self.num_classes
 
-
         inter = None
         if not self.intra_only:
-            a = torch.ones([num_classes, num_classes])
-            inter_mask = (a - torch.eye(num_classes)).type(torch.ByteTensor).cuda()
+            inter_mask = ~torch.eye(num_classes, dtype=torch.bool, device=mmds.device)
+
             inter_mmds = torch.masked_select(mmds, inter_mask.bool())
             inter = torch.sum(inter_mmds) / (self.num_classes * (self.num_classes - 1))
         #print(inter)
@@ -263,7 +259,6 @@ class PAA_C(object):
             s_label,t_label: Single label
         """
         # if t_label.size()[0] == 0:
-        #     return torch.Tensor([0.]).cuda()
         # else:
         self.filtered_classes = []
         for c in range(self.num_classes):
@@ -276,7 +271,6 @@ class PAA_C(object):
             #     filtered_label_tar = t_label[filtered_label_index]
             #     filtered_fea_tar = target[filtered_label_index]
             # if filtered_label_tar.size()[0] == 0:
-            #     return torch.Tensor([0.]).cuda()
             # else:
             #     self.get_loss(source, filtered_fea_tar, s_label, filtered_label_tar)
 
@@ -286,32 +280,12 @@ class PAA_C(object):
             target:
             t_label: one-hot labels with shape (batch_size * num of classes).
         """
-        batch_size_full = int(target.size()[0])
-        labels_index = torch.argmax(t_label, dim=1)
-        # labels_count = torch.bincount(labels_index)
-        labels_single = torch.tensor([t_label[m][labels_index[m]] for m in range(batch_size_full)])
-
-        # min_dist = torch.min(target['dist2center'], dim=1)[0]
-        mask = labels_single >= self.threshold
-
-        cluster_0_index, cluster_1_index, cluster_2_index = torch.where(labels_index == 0)[0], \
-            torch.where(labels_index == 1)[0], torch.where(labels_index == 2)[0]
-        labels_index[cluster_0_index] = self.cluster_label[0]
-        labels_index[cluster_1_index] = self.cluster_label[1]
-        labels_index[cluster_2_index] = self.cluster_label[2]
-
-        # filtered_feature = torch.tensor([item.cpu().detach().numpy() for item in filtered_feature]).cuda()
-        if len([target[m] for m in range(mask.size(0)) if mask[m].item() == 1]) == 0:
-            filtered_feature = torch.tensor([])
-            filtered_label = torch.tensor([])
-            filtered_label_single = torch.tensor([])
-        else:
-            filtered_feature = torch.stack([target[m] for m in range(mask.size(0)) if mask[m].item() == 1])
-            filtered_label_single = torch.stack([labels_index[m] for m in range(mask.size(0)) if mask[m].item() == 1])
-            filtered_label = torch.stack([t_label[m] for m in range(mask.size(0)) if mask[m].item() == 1])
-        #print(filtered_label_single)
-        return filtered_feature.cuda(), filtered_label_single.cuda(), filtered_label_single.size(0), filtered_label
-
+        # 修复：先查表再筛选，避免原地重写类别和逐样本 CPU 同步。
+        confidence, indices = t_label.detach().max(dim=1)
+        mask = confidence >= self.threshold
+        mapping = torch.as_tensor(self.cluster_label, device=target.device, dtype=torch.long)
+        labels = mapping[indices[mask]]
+        return target[mask], labels, labels.numel(), t_label[mask]
 
     #获得loss
     def get_loss(self, source, target, s_label, t_label, source_proto):#原型特征
@@ -324,16 +298,16 @@ class PAA_C(object):
         s_label_single = torch.argmax(s_label, dim=1)
         target, t_label_single, selected_num, t_label = self.filter_samples(target, t_label)
         self.filter_classes(t_label_single)
-        self.compute_target_proto(target, t_label_single, source_proto)
+        # 修复：只对两域都有样本的类别计算核，避免空块产生 NaN。
+        self.filtered_classes = [c for c in self.filtered_classes if (s_label_single == c).any()]
+        self.proto_dist = source.new_zeros(())
+        if not self.filtered_classes:
+            return source.sum() * 0, selected_num, self.proto_dist.cpu()
+        self.compute_target_proto(target.detach(), t_label_single, source_proto)
         source, target, nums_S, nums_T = self.fea_label_sort(source, target, s_label_single, t_label_single)
-        # calculate PAAC loss
-        if len(nums_T) == 0:
-            return torch.tensor(0.).cuda(), selected_num, torch.tensor(0.)
-        else:
-            paaC = self.cal_PAAC_loss(source, target, nums_S, nums_T)
 
-            # sim_matrix = torch.clamp(PAAC_loss, min=1e-7, max=1 - 1e-7)
-            return paaC.cuda(), selected_num, self.proto_dist.cpu()
+        paaC = self.cal_PAAC_loss(source, target, nums_S, nums_T)
+        return paaC, selected_num, self.proto_dist.cpu()
 
     def compute_target_proto(self, target, t_label_single, source_proto):
         """
@@ -343,9 +317,9 @@ class PAA_C(object):
             source_proto: Domain_adaption_model.P (num of classes, hidden_4)
         """
         if len(self.filtered_classes) == self.num_classes:
-            t_label = torch.eye(self.num_classes)[t_label_single].cuda() # to one-hot label
+            t_label = torch.eye(self.num_classes, device=target.device)[t_label_single] # to one-hot label
             self.P_tar = torch.matmul(
-                torch.inverse(torch.diag(t_label.sum(axis=0)) + torch.eye(self.num_classes).cuda()),
+                torch.inverse(torch.diag(t_label.sum(axis=0)) + torch.eye(self.num_classes, device=target.device)),
                 torch.matmul(t_label.T, target))
 
             self.proto_dist = self.compute_paired_dist(self.P_tar, source_proto).diag()
@@ -353,4 +327,3 @@ class PAA_C(object):
             # self.stored_mat = torch.matmul(self.V, self.P_tar.T)
             # target_logit
             # target_predict = torch.matmul(torch.matmul(self.U, target.T).T, self.stored_mat)
-

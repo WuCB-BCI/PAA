@@ -66,26 +66,26 @@ class Domain_adversarial_model(nn.Module):
    def __init__(self,hidden_1,hidden_2,hidden_3,hidden_4,num_of_class,low_rank,max_iter,upper_threshold,lower_threshold):
        super(Domain_adversarial_model,self).__init__()
        self.fea_extrator_f= feature_extractor(hidden_1,hidden_2)
-       self.fea_extrator_g= feature_extractor(hidden_3,hidden_4)
        self.U=nn.Parameter(torch.randn(low_rank,hidden_2),requires_grad=True)
        self.V=nn.Parameter(torch.randn(low_rank,hidden_4),requires_grad=True)
-       self.P=torch.randn(num_of_class,hidden_4)
+       self.register_buffer('P', torch.randn(num_of_class,hidden_4), persistent=False)
        self.stored_mat=torch.matmul(self.V,self.P.T)
        self.max_iter=max_iter
        self.upper_threshold=upper_threshold
        self.lower_threshold=lower_threshold
 #       self.diff=(upper_threshold-lower_threshold)
        self.threshold=upper_threshold
-       self.cluster_label=np.zeros(num_of_class)
+       self.cluster_label=np.arange(num_of_class)
        self.num_of_class=num_of_class
+
    def forward(self,source,target,source_label):
        feature_source_f=self.fea_extrator_f(source)
        feature_target_f=self.fea_extrator_f(target)
 #       feature_source_g=feature_source_f
-       feature_source_g=self.fea_extrator_f(source)
+       feature_source_g=feature_source_f
        ##torch.matmul(source_label.T,torch.ones(batch_num,num_of_class))
        ## Update P through some algebra computations for the convenice of broadcast
-       self.P=torch.matmul(torch.inverse(torch.diag(source_label.sum(axis=0))+torch.eye(self.num_of_class).cuda())
+       self.P=torch.matmul(torch.inverse(torch.diag(source_label.sum(axis=0))+torch.eye(self.num_of_class, device=self.U.device))
                            ,torch.matmul(source_label.T,feature_source_g))
 #       self.P=torch.matmul(torch.inverse(torch.diag(source_label.sum(axis=0))),torch.matmul(source_label.T,feature_source_g))
        self.stored_mat=torch.matmul(self.V,self.P.T)
@@ -98,14 +98,16 @@ class Domain_adversarial_model(nn.Module):
        sim_matrix=self.get_cos_similarity_distance(source_label_feature)
        sim_matrix_target=self.get_cos_similarity_distance(target_label_feature)
        return source_predict,feature_source_f,feature_target_f,sim_matrix,sim_matrix_target,target_label_feature
+
    def compute_target_centroid(self,target,target_label):
        feature_source_g=self.fea_extrator_f(target)
-       target_centroid=torch.matmul(torch.inverse(torch.diag(target_label.sum(axis=0))+torch.eye(self.num_of_class).cuda()),torch.matmul(target_label.T,feature_source_g))
+       target_centroid=torch.matmul(torch.inverse(torch.diag(target_label.sum(axis=0))+torch.eye(self.num_of_class, device=self.U.device)),torch.matmul(target_label.T,feature_source_g))
        return target_centroid
+
    def target_domain_evaluation(self,test_features,test_labels):
        self.eval()
        feature_target_f=self.fea_extrator_f(test_features)
-       test_logit=torch.matmul(torch.matmul(self.U,feature_target_f.T).T,self.stored_mat.cuda())
+       test_logit=torch.matmul(torch.matmul(self.U,feature_target_f.T).T,self.stored_mat.to(self.U.device))
        test_cluster=torch.nn.functional.softmax(test_logit, dim=1)
        test_cluster=np.argmax(test_cluster.cpu().detach().numpy(),axis=1)
        test_labels=np.argmax(test_labels.cpu().detach().numpy(),axis=1)
@@ -116,21 +118,12 @@ class Domain_adversarial_model(nn.Module):
 #       acc=np.sum(label_smooth(test_predict)==test_labels)/len(test_predict)
        acc=np.sum(test_predict==test_labels)/len(test_predict)
        nmi=metrics.normalized_mutual_info_score(test_predict,test_labels)
-       return acc,nmi   
+       return acc,nmi
+
    def cluster_label_update(self,source_features,source_labels):
        self.eval()
-       feature_target_f=self.fea_extrator_f(source_features)
-       source_logit=torch.matmul(torch.matmul(self.U,feature_target_f.T).T,self.stored_mat.cuda())
-       source_cluster=np.argmax(torch.nn.functional.softmax(source_logit, dim=1).cpu().detach().numpy(),axis=1)
-       source_labels=np.argmax(source_labels.cpu().detach().numpy(),axis=1)
-       for i in range(len(self.cluster_label)):
-           samples_in_cluster_index=np.where(source_cluster==i)[0]
-           label_for_samples=source_labels[samples_in_cluster_index]
-           if len(label_for_samples)==0:
-              self.cluster_label[i]=0
-           else:
-              label_for_current_cluster=np.argmax(np.bincount(label_for_samples))
-              self.cluster_label[i]=label_for_current_cluster
+       from paa_utils import refresh_source
+       source_cluster, source_labels = refresh_source(self, source_features, source_labels)
        source_predict=np.zeros_like(source_labels)
        for i in range(len(self.cluster_label)):
            cluster_index=np.where(source_cluster==i)[0]
@@ -138,17 +131,18 @@ class Domain_adversarial_model(nn.Module):
        acc=np.sum(source_predict==source_labels)/len(source_predict)
        nmi=metrics.normalized_mutual_info_score(source_predict,source_labels)
        return acc,nmi
+
    def visualization(self,target,target_labels,tsne=0):
        feature_target_f=self.fea_extrator_f(target)
-       target_feature=torch.matmul(torch.matmul(self.U,feature_target_f.T).T,self.stored_mat.cuda())
+       target_feature=torch.matmul(torch.matmul(self.U,feature_target_f.T).T,self.stored_mat.to(self.U.device))
        #       target_feature=torch.nn.functional.softmax(target_feature, dim=1)
        target_feature=target_feature.cpu().detach().numpy()
        feature_target_f=feature_target_f.cpu().detach().numpy()
        target_labels=np.argmax(target_labels.cpu().detach().numpy(),axis=1)
-       colors1 = '#00CED1' #点的颜色
+       colors1 = '#00CED1'
        colors2 = '#DC143C'
        colors3 = '#008000'
-       area = np.pi * 4**2  # 点面积 
+       area = np.pi * 4**2
        if tsne==0:       
            x0=target_feature[np.where(target_labels==0)[0]]
            x1=target_feature[np.where(target_labels==1)[0]]
@@ -168,6 +162,7 @@ class Domain_adversarial_model(nn.Module):
            plt.scatter(x1[:,0],x1[:,1], s=area, c=colors2, alpha=0.4)
            plt.scatter(x2[:,0],x2[:,1], s=area, c=colors3, alpha=0.4)
            plt.show()
+
    def predict(self,target):
        with torch.no_grad():
            self.eval()         
@@ -180,6 +175,7 @@ class Domain_adversarial_model(nn.Module):
            test_cluster[cluster_1_index]=self.cluster_label[1]
            test_cluster[cluster_2_index]=self.cluster_label[2]
        return test_cluster
+
    def get_cos_similarity_distance(self, features):
         """Get distance in cosine similarity
         :param features: features of samples, (batch_size, num_clusters)
@@ -188,10 +184,11 @@ class Domain_adversarial_model(nn.Module):
         # (batch_size, num_clusters)
         features_norm = torch.norm(features, dim=1, keepdim=True)
         # (batch_size, num_clusters)
-        features = features / features_norm
+        features = features / features_norm.clamp_min(1e-12)
         # (batch_size, batch_size)
         cos_dist_matrix = torch.mm(features, features.transpose(0, 1))
         return cos_dist_matrix
+
    def get_cos_similarity_by_threshold(self, cos_dist_matrix):
         """Get similarity by threshold
         :param cos_dist_matrix: cosine distance in matrix,
@@ -205,6 +202,7 @@ class Domain_adversarial_model(nn.Module):
         dissimilar = torch.tensor(0, dtype=dtype, device=device)
         sim_matrix = torch.where(cos_dist_matrix > self.threshold, similar,dissimilar)#大于域值的部分，会被选中吧
         return sim_matrix
+
    def compute_indicator(self,cos_dist_matrix):
        device = cos_dist_matrix.device
        dtype = cos_dist_matrix.dtype
@@ -215,7 +213,6 @@ class Domain_adversarial_model(nn.Module):
        w = w1 + w2
        nb_selected=torch.sum(w)
        return w,nb_selected
-
 
    def update_threshold(self, epoch: int):
         """Update threshold
@@ -237,14 +234,13 @@ class Domain_adversarial_model(nn.Module):
         self.threshold=(self.upper_threshold+self.lower_threshold)/2
         return self.upper_threshold
 #        print(">>> new threshold is {}".format(new_threshold), flush=True)
+
    def get_parameters(self) -> List[Dict]:
        params = [
             {"params": self.fea_extrator_f.fc1.parameters(), "lr_mult": 1},
             {"params": self.fea_extrator_f.fc2.parameters(), "lr_mult": 1},
-            {"params": self.fea_extrator_g.fc1.parameters(), "lr_mult": 1},
-            {"params": self.fea_extrator_g.fc2.parameters(), "lr_mult": 1},
+
             {"params": self.U, "lr_mult": 1},
             {"params": self.V, "lr_mult": 1},
                 ]
-       return params  
-
+       return params

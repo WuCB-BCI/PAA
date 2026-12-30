@@ -2,33 +2,26 @@
 
 import numpy as np
 import torch
-import time
-# import ctypes
-# ctypes.cdll.LoadLibrary('caffe2_nvrtc.dll')
 import torch.nn as nn
-from torch.autograd import Variable
-import torch.utils.data as Data
+
+
 from torch.nn import init
-import os
 import random
 import matplotlib.pyplot as plt
-from torch.optim import Adam, SGD, RMSprop
+from torch.optim import Adam, RMSprop
 from typing import Optional
-import scipy.io as scio
 from torch.optim.optimizer import Optimizer
-from sklearn import preprocessing
 from Adversarial import DomainAdversarialLoss
 from PAA_C import PAA_C
 from PAA_L import PAA_L
 from PAA_M import Domain_adversarial_model, discriminator, Pairwise_Learning
 from DataProcess import get_dataset_cross_session1, get_dataset_cross_allsession, \
     get_true_label_session1, get_true_label_allsession
-import warnings
+from paa_utils import prepare, refresh_source, align_probs, load_state
+from pathlib import Path
 import seaborn as sns
 from sklearn.metrics import confusion_matrix
 from sklearn.preprocessing import normalize
-
-warnings.filterwarnings("ignore")
 
 print(torch.__version__)
 print(torch.version.cuda)
@@ -40,7 +33,6 @@ print("index of GPU：", torch.cuda.current_device())  #
 print("Name of GPU：", torch.cuda.get_device_name(0))  #
 
 
-# warnings.filterwarnings("ignore")
 def setup_seed(seed):  ## setup the random seed
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -115,21 +107,34 @@ def weigth_init(m):  ## model parameter intialization
         m.bias.data.zero_()
 
 
-def checkpoint(model, ada_classifity,rms_classifity, checkpoint_PATH, flag, epoch, pred_target,index):  ## saving or loading the checkpoint model
+def checkpoint(model, ada_classifity, rms_classifity, checkpoint_PATH, flag, epoch=0,
+               pred_target=None, index=0, held_out=None):
+    path = Path(checkpoint_PATH)
+    if path.is_dir():
+        path = path / 'paaM.pth'
+    heads = (ada_classifity, rms_classifity)
     if flag == 'load':
-        pass
-        #noNeed
-    elif flag == 'save':
-        torch.save({'P': model.P, 'stored_mat': model.stored_mat, 'cluster_label': model.cluster_label,
-                    'threshold': ada_classifity.threshold,
-                    'upper_threshold': ada_classifity.upper_threshold, 'lower_threshold': ada_classifity.lower_threshold,
-                    'state_dict': model.state_dict(),#这个是模型的参数
-                    'ada_Pairwise_state_dict': ada_classifity.state_dict(),
-                    'rms_Pairwise_state_dict': rms_classifity.state_dict(),
-                    'target_pred': pred_target}, checkpoint_PATH + '/' +'model'+str(index)+'_'+str(epoch) + '.pth.tar')
-        torch.save(model,checkpoint_PATH + '/' +'model'+'_'+str(epoch) + '.pth')
-        torch.save(ada_classifity, checkpoint_PATH + '/' + 'ada_Classifity'  + '_' + str(epoch) + '.pth')
-        torch.save(rms_classifity, checkpoint_PATH + '/' + 'rms_Classifity'  + '_' + str(epoch) + '.pth')
+        state = load_state(path, model.U.device)
+        model.load_state_dict(state['state_dict'])
+        model.P = state['P']
+        model.stored_mat = model.V.detach() @ model.P.T
+        model.cluster_label = np.asarray(state['cluster_label'])
+        model.eval()
+        for head, saved in zip(heads, state['heads']):
+            head.load_state_dict(saved['state_dict'])
+            head.cluster_label = np.asarray(saved['mapping'])
+            head.upper_threshold, head.lower_threshold, head.threshold = saved['thresholds']
+            head.stored_mat = head.V.detach() @ model.P.T
+            head.eval()
+        return state
+    if flag != 'save':
+        raise ValueError(flag)
+    torch.save(dict(epoch=epoch, P=model.P.detach(), state_dict=model.state_dict(),
+                    cluster_label=model.cluster_label.tolist(), held_out=held_out,
+                    target_pred=pred_target,
+                    heads=[dict(state_dict=h.state_dict(), mapping=h.cluster_label.tolist(),
+                                thresholds=[h.upper_threshold,h.lower_threshold,h.threshold])
+                           for h in heads]), path)
 
 
 def plot_heatmap(data_set, best_file, savepath, datapath, tar_set, index):
@@ -137,40 +142,47 @@ def plot_heatmap(data_set, best_file, savepath, datapath, tar_set, index):
     label_true = get_true_label_session1(datapath, tar_set) if data_set == 'session1' else get_true_label_allsession(
         datapath, tar_set)
 
-    model_CKPT = torch.load(best_file)
-    pred = model_CKPT['target_pred']
+    model_CKPT = load_state(best_file, 'cpu')
+    pred = model_CKPT['target_pred'][index]
+    if model_CKPT.get('held_out') is not None:
+        load = get_dataset_cross_session1 if data_set == 'session1' else get_dataset_cross_allsession
+        target = load(datapath, tar_set, tar_set)[0]
+        label_true = label_true[target['subject'] == str(model_CKPT['held_out'])]
 
     sns.set()
     f, ax = plt.subplots()
 
     C2 = confusion_matrix(label_true, pred, labels=[0, 1, 2])
     C2 = normalize(C2, axis=1, norm='l1')
-    sns.heatmap(C2, annot=True, ax=ax, square=True, cmap='YlGnBu')  # 画热力图
+    sns.heatmap(C2, annot=True, ax=ax, square=True, cmap='YlGnBu')
 
     ax.set_title('Confusion Matrix')
     ax.set_xlabel('Predict')
     ax.set_ylabel('True Label')
-    if index == 0:
-        plt.savefig(savepath + '\\last_heatmap_ada_classifity.png')
-    else:
-        plt.savefig(savepath + '\\best_heatmap_rms_calssisity.png')
+    plt.savefig(Path(savepath) / ('ada.png' if index == 0 else 'rms.png'))
     plt.close()
 
 
-def get_generated_targets(model, ada_classifity, rms_classifity, x_s, x_t,
-                          labels_s):  ## Get generated labels by threshold
+def get_generated_targets(model, ada_classifity, rms_classifity, x_s, x_t, labels_s):
     with torch.no_grad():
-        model.eval()
-        _, _, target_feature, _ = model(x_s, x_t, labels_s)
-        # device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        dist_matrix = ada_classifity(target_feature, model.P)
-        estimated_sim_truth = model.get_cos_similarity_distance(labels_s)
-        sim_matrix_target = ada_classifity.get_cos_similarity_by_threshold(dist_matrix)  # 获取为标签
+        _, _, z, _ = model(x_s, x_t, labels_s)
+        a, _ = ada_classifity(z, model.P)
+        b, _ = rms_classifity(z, model.P)
+        return (model.get_cos_similarity_distance(labels_s),
+                ada_classifity.get_cos_similarity_by_threshold(a),
+                rms_classifity.get_cos_similarity_by_threshold(b))
 
-        dist_matrix1 = rms_classifity(target_feature, model.P)
-        sim_matrix_target1 = rms_classifity.get_cos_similarity_by_threshold(dist_matrix1)
-        return estimated_sim_truth, sim_matrix_target, sim_matrix_target1
 
+def relation_bce(sim, truth):
+    eta = 1e-5
+    return -(truth * torch.log(sim + eta) + (1-truth) * torch.log(1-sim + eta))
+
+
+def target_loss(head, sim):
+    with torch.no_grad():
+        truth = head.get_cos_similarity_by_threshold(sim)
+        mask, count = head.compute_indicator(sim)
+    return (mask * relation_bce(sim, truth)).sum() / count.clamp_min(1)
 
 
 def train_model(loader_train, loader_test,model, ada_classifity,rms_classifity, paaL, paaC,
@@ -178,10 +190,6 @@ def train_model(loader_train, loader_test,model, ada_classifity,rms_classifity, 
                 hidden_4, epoch, parameter, batch_num, dann_loss):  ## model training
     cls_loss_sum = 0.0
     transfer_loss_sum = 0.0
-    boost_factor = 0.0
-    loss_3 = 0.0
-    loss = 0.0
-    loss_2 = 0.0
 
     if parameter['boost_type'] == 'linear':
         boost_factor = parameter['cluster_weight'] * (epoch / model.max_iter)
@@ -190,182 +198,63 @@ def train_model(loader_train, loader_test,model, ada_classifity,rms_classifity, 
     elif parameter['boost_type'] == 'constant':
         boost_factor = parameter['cluster_weight']
     #Load Data
-    train_source_iter, train_target_iter = enumerate(loader_train), enumerate(loader_test)
+    device = model.U.device
+    heads = (ada_classifity, rms_classifity)
+    optimizers = (optimizer, optimizer_ada_class, optimizer_rms_class)
+    paaC.update_cluster_label(ada_classifity.cluster_label)
+    model.train()
+    for head in heads:
+        head.train()
 
-    # todo:step 1
-    for i in range(batch_num):
-        # loading data: x_s:source feature,x_t:target feature,labels_s:source label
-        model.train()
-        ada_classifity.train()
-        rms_classifity.train()
-        dann_loss.train()
-        _, (x_s, labels_s) = next(train_source_iter)
-        x_s, labels_s = Variable(x_s.cuda()), Variable(labels_s.cuda())
-        _, (x_t, _) = next(train_target_iter)
-        x_t = Variable(x_t.cuda())
+    for stage in (1, 2, 3):
+        model.requires_grad_(stage == 1)
+        model.fea_extrator_f.requires_grad_(stage != 2)
+        dann_loss.requires_grad_(stage == 1)
+        dann_loss.train(stage == 1)
+        for head in heads:
+            head.requires_grad_(stage != 3)
 
-        # Source domain Truth labels and pseudo labels generated by two classifiers
-        estimated_sim_truth, estimated_sim_truth_target, estimated_sim_truth_target1 = get_generated_targets(model,
-                                                                                                             ada_classifity,
-                                                                                                             rms_classifity,
-                                                                                                             x_s, x_t,
-                                                                                                             labels_s)
-        # sim_matrix: source domain sim matrix
-        _, feature_source_f, feature_target_f, sim_matrix = model(x_s, x_t, labels_s)
-        eta = 0.00001
-        # pairwise loss matrix on source domain
-        bce_loss = -(torch.log(sim_matrix + eta) * estimated_sim_truth) - (1 - estimated_sim_truth) * torch.log(
-            1 - sim_matrix + eta)
-        cls_loss = torch.mean(bce_loss)
-        # pairwise loss matrix on target domain
-        sim_matrix_target, pred_tar = ada_classifity(feature_target_f, model.P)
-        sim_matrix_target_ada = ada_classifity.get_cos_similarity_by_threshold(sim_matrix_target)
+        for i, ((x_s, labels_s), (x_t,)) in enumerate(zip(loader_train, loader_test)):
+            if i >= batch_num:
+                break
+            x_s, labels_s, x_t = x_s.to(device), labels_s.to(device), x_t.to(device)
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
+            _, zs, zt, sim_matrix = model(x_s, x_t, labels_s)
+            truth = model.get_cos_similarity_distance(labels_s)
 
-        sim_matrix_target1 = rms_classifity(feature_target_f, model.P)
-        sim_matrix_target_rms = rms_classifity.get_cos_similarity_by_threshold(sim_matrix_target1)
+            src_rel = [relation_bce(h(zs, model.P)[0], truth).mean() for h in heads]
+            cls_loss = sum(src_rel) / 2
+            if stage != 2:
+                cls_loss = (cls_loss + relation_bce(sim_matrix, truth).mean()) / 2
+            a, pred_tar = ada_classifity(zt, model.P)
+            b, _ = rms_classifity(zt, model.P)
+            cluster = target_loss(ada_classifity, a) + target_loss(rms_classifity, b)
+            transfer_loss = dann_loss(zs + 0.005 * torch.randn_like(zs),
+                                      zt + 0.005 * torch.randn_like(zt))
+            if stage == 1:
+                P_loss = torch.norm(model.P.T @ model.P - torch.eye(hidden_4, device=device), 'fro')
+                paaL_loss = paaL.get_loss(zs, zt, labels_s, align_probs(pred_tar, ada_classifity.cluster_label))
+                paaC_loss, _, _ = paaC.get_loss(zs, zt, labels_s, pred_tar, model.P.detach())
+                loss = (cls_loss + transfer_loss + 0.5*paaL_loss + 0.5*paaC_loss
+                        + 0.01*P_loss + boost_factor*0.1*cluster)
+                cls_loss_sum += cls_loss.detach()
+                transfer_loss_sum += transfer_loss.detach()
+            elif stage == 2:
+                loss = cls_loss + boost_factor*0.1*cluster + transfer_loss - discrepancy(a, b, if_fea=True)
+            else:
+                loss = transfer_loss + cls_loss + cluster
+            loss.backward()
+            if stage != 2:
+                optimizer.step()
+            if stage != 3:
+                optimizer_ada_class.step()
+                optimizer_rms_class.step()
 
-        # Pairwise loss
-        bce_loss_target = -(torch.log(sim_matrix_target_ada + eta) * estimated_sim_truth_target) - \
-                          (1 - estimated_sim_truth_target) * torch.log(1 - sim_matrix_target_ada + eta)
-
-        bce_loss_target1 = -(torch.log(sim_matrix_target_rms + eta) * estimated_sim_truth_target1) - \
-                           (1 - estimated_sim_truth_target1) * torch.log(1 - sim_matrix_target_rms + eta)
-
-        # valid pair selection for the target domain
-        indicator, nb_selected = ada_classifity.compute_indicator(sim_matrix_target)
-        cluster_loss = torch.sum(indicator * bce_loss_target) / nb_selected
-
-        indicator1, nb_selected1 = rms_classifity.compute_indicator(sim_matrix_target1)
-        cluster_loss1 = torch.sum(indicator1 * bce_loss_target1) / nb_selected1
-
-        # regularization
-        P_loss = torch.norm(torch.matmul(model.P.T, model.P) - torch.eye(hidden_4).cuda(), 'fro')
-        # domain adversarial loss
-        transfer_loss = dann_loss(feature_source_f + 0.005 * torch.randn((parameter['batchsize'], hidden_4)).cuda(),
-                                  feature_target_f + 0.005 * torch.randn((parameter['batchsize'], hidden_4)).cuda())
-        paaL_loss = paaL.get_loss(feature_source_f, feature_target_f, labels_s, pred_tar)
-        paaC_loss, _, _ = paaC.get_loss(feature_source_f, feature_target_f, labels_s, pred_tar, model.P.detach())
-
-        cls_loss_sum += cls_loss.data  #
-        transfer_loss_sum += transfer_loss.data
-
-        loss = cls_loss + transfer_loss * 1 + paaL_loss * 0.5 + paaC_loss * 0.5 + 0.01 * P_loss + \
-               boost_factor * cluster_loss * 0.1 + boost_factor * cluster_loss1 * 0.1
-
-        optimizer.zero_grad()
-        optimizer_ada_class.zero_grad()
-        optimizer_rms_class.zero_grad()
-        loss.backward()
-        optimizer.step()
-        optimizer_ada_class.step()
-        optimizer_rms_class.step()
-
-    # todo:step 2
-    for i in range(batch_num):
-        for parm in model.fea_extrator_f.parameters():
-            parm.requires_grad = False
-
-        estimated_sim_truth, sim_matrix_target, sim_matrix_target1 = \
-            get_generated_targets(model, ada_classifity, rms_classifity, x_s, x_t, labels_s)
-        eta = 0.00001
-        _, feature_source_f, feature_target_f, sim_matrix = model(x_s, x_t, labels_s)
-        bce_loss = -(torch.log(sim_matrix + eta) * estimated_sim_truth) - (1 - estimated_sim_truth) * torch.log(
-            1 - sim_matrix + eta)
-        cls_loss = torch.mean(bce_loss)
-        transfer_loss = dann_loss(feature_source_f + 0.005 * torch.randn((parameter['batchsize'], hidden_4)).cuda(),
-                                  feature_target_f + 0.005 * torch.randn((parameter['batchsize'], hidden_4)).cuda())
-
-        dis_target_2 = discrepancy(sim_matrix_target, sim_matrix_target1, if_fea=True)
-        loss_2 = transfer_loss + cls_loss - dis_target_2
-
-        optimizer.zero_grad()
-        optimizer_ada_class.zero_grad()
-        optimizer_rms_class.zero_grad()
-        loss_2.backward()
-        optimizer.step()
-        optimizer_ada_class.step()
-        optimizer_rms_class.step()
-
-        for parm in model.fea_extrator_f.parameters():
-            parm.requires_grad = True
-
-    # todo:step3
-    for i in range(batch_num):
-
-        for parm in ada_classifity.stored_mat:
-            parm.detach().requires_grad = False
-        for parm1 in ada_classifity.U:
-            parm1.detach().requires_grad = False
-        for parm2 in ada_classifity.V:
-            parm2.detach().requires_gard = False
-
-        for parm in rms_classifity.stored_mat:
-            parm.detach().requires_grad = False
-        for parm1 in rms_classifity.U:
-            parm1.detach().requires_grad = False
-        for parm2 in rms_classifity.V:
-            parm2.detach().requires_gard = False
-
-
-        _, feature_source_f, feature_target_f, sim_matrix = model(x_s, x_t, labels_s)
-        transfer_loss = dann_loss(feature_source_f + 0.005 * torch.randn((parameter['batchsize'], hidden_4)).cuda(),
-                                  feature_target_f + 0.005 * torch.randn((parameter['batchsize'], hidden_4)).cuda())
-        #P_loss = torch.norm(torch.matmul(model.P.T, model.P) - torch.eye(hidden_4).cuda(), 'fro')
-
-        estimated_sim_truth, estimated_sim_truth_target, estimated_sim_truth_target1 = get_generated_targets(model,
-                                                                                                             ada_classifity,
-                                                                                                             rms_classifity,
-                                                                                                             x_s, x_t,
-                                                                                                             labels_s)
-        # pairwise loss matrix on target domain
-        sim_matrix_target, pred_tar = ada_classifity(feature_target_f, model.P)
-        sim_matrix_target_ada = ada_classifity.get_cos_similarity_by_threshold(sim_matrix_target)
-
-        sim_matrix_target1 = rms_classifity(feature_target_f, model.P)
-        sim_matrix_target_rms = rms_classifity.get_cos_similarity_by_threshold(sim_matrix_target1)
-
-        # Pairwise loss
-        bce_loss_target = -(torch.log(sim_matrix_target_ada + eta) * estimated_sim_truth_target) - \
-                          (1 - estimated_sim_truth_target) * torch.log(1 - sim_matrix_target_ada + eta)
-
-        bce_loss_target1 = -(torch.log(sim_matrix_target_rms + eta) * estimated_sim_truth_target1) - \
-                           (1 - estimated_sim_truth_target1) * torch.log(1 - sim_matrix_target_rms + eta)
-
-        # valid pair selection for the target domain
-        indicator, nb_selected = ada_classifity.compute_indicator(sim_matrix_target)
-        cluster_loss = torch.sum(indicator * bce_loss_target) / nb_selected
-
-        indicator1, nb_selected1 = rms_classifity.compute_indicator(sim_matrix_target1)
-        cluster_loss1 = torch.sum(indicator1 * bce_loss_target1) / nb_selected1
-
-        bce_loss = -(torch.log(sim_matrix + eta) * estimated_sim_truth) - (1 - estimated_sim_truth) * torch.log(
-            1 - sim_matrix + eta)
-        cls_loss = torch.mean(bce_loss)
-        loss_3 = transfer_loss + (cls_loss + cluster_loss + cluster_loss1) #Adv_loss + Ral_loss
-
-        optimizer.zero_grad()
-        optimizer_ada_class.zero_grad()
-        optimizer_rms_class.zero_grad()
-        loss_3.backward()
-        optimizer.step()
-        optimizer_ada_class.step()
-        optimizer_rms_class.step()
-
-        for parm in ada_classifity.stored_mat:
-            parm.detach().requires_grad = True
-        for parm1 in ada_classifity.U:
-            parm1.detach().requires_grad = True
-        for parm2 in ada_classifity.V:
-            parm2.detach().requires_gard = True
-
-        for parm in rms_classifity.stored_mat:
-            parm.detach().requires_grad = True
-        for parm1 in rms_classifity.U:
-            parm1.detach().requires_grad = True
-        for parm2 in rms_classifity.V:
-            parm2.detach().requires_gard = True
-
-
+    model.requires_grad_(True)
+    dann_loss.requires_grad_(True)
+    for head in heads:
+        head.requires_grad_(True)
 
     ada_classifity.update_threshold(epoch)
     rms_classifity.update_threshold(epoch)
@@ -373,86 +262,48 @@ def train_model(loader_train, loader_test,model, ada_classifity,rms_classifity, 
     return cls_loss_sum.cpu().detach().numpy(), transfer_loss_sum.cpu().detach().numpy()
 
 
-def train_and_test_GAN(parameter):  ## pipeline for PR-PL model
+def train_and_test_GAN(parameter):  # PAA-M
     setup_seed(parameter['seed'])
 
-    hidden_1, hidden_2, hidden_3, hidden_4 = parameter['hidden_1'], parameter['hidden_2'], \
-                                             parameter['hidden_3'], parameter['hidden_4']
-
+    hidden_1, hidden_2, hidden_4 = parameter['hidden_1'], parameter['hidden_2'], parameter['hidden_4']
     num_of_class, low_rank, upper_threshold, lower_threshold = parameter['num_of_class'], parameter['low_rank'],\
                                                                parameter['upper_threshold'], parameter['lower_threshold']
 
-    if parameter['src_set'] == 'V' or parameter['tar_set'] == 'V':
-        lenght_s1 = 6869
-        lenght_alls = 18304
-    else:
-        lenght_s1 = 10035
-        lenght_alls = 28350
-    batch_num = 0
-    if parameter['data_set'] == 'session1':
-        batch_num = lenght_s1 // parameter['batchsize']
-        target_set, source_set = get_dataset_cross_session1(parameter['datapath'],
-                                                            parameter['src_set'], parameter['tar_set'])
-    elif parameter['data_set'] == 'allsession':
-        batch_num = lenght_alls // parameter['batchsize']
-        target_set, source_set = get_dataset_cross_allsession(parameter['datapath'],
-                                                              parameter['src_set'], parameter['tar_set'])
+    device, loader_train, loader_test, batch_num, source_features, source_labels, test_features, test_labels = prepare(parameter)
+    if hidden_4 != hidden_2:
+        raise ValueError('Prototype dimension hidden_4 must match hidden_2')
 
-    torch_dataset_train = Data.TensorDataset(torch.from_numpy(source_set['feature']),
-                                             torch.from_numpy(source_set['label']))
-    torch_dataset_test = Data.TensorDataset(torch.from_numpy(target_set['feature']),
-                                            torch.from_numpy(target_set['label']))
-    test_features, test_labels = torch.from_numpy(target_set['feature']), torch.from_numpy(target_set['label'])
-    source_features, source_labels = torch.from_numpy(source_set['feature']), torch.from_numpy(source_set['label'])
-    loader_train = Data.DataLoader(
-        dataset=torch_dataset_train,
-        batch_size=parameter['batchsize'],
-        shuffle=True,
-        num_workers=0
-    )
-    loader_test = Data.DataLoader(
-        dataset=torch_dataset_test,
-        batch_size=parameter['batchsize'],
-        shuffle=True,
-        num_workers=0
-    )
     max_iter = parameter['max_iter']
     setup_seed(parameter['seed'])
     # model initialization
-    model = Domain_adversarial_model(hidden_1, hidden_2, hidden_4, num_of_class,low_rank, max_iter).cuda(0)
-    domain_discriminator = discriminator(hidden_2).cuda()
+    model = Domain_adversarial_model(hidden_1, hidden_2, hidden_4, num_of_class,low_rank, max_iter).to(device)
+    domain_discriminator = discriminator(hidden_2).to(device)
 
-    ada_classifity = Pairwise_Learning(hidden_3, hidden_4, num_of_class,
-                                       low_rank, max_iter, upper_threshold, lower_threshold, model.P).cuda(0)
+    ada_classifity = Pairwise_Learning(hidden_2, hidden_4, num_of_class,
+                                       low_rank, max_iter, upper_threshold, lower_threshold, model.P).to(device)
 
     rms_classifity = Pairwise_Learning(hidden_2, hidden_4, num_of_class,
-                                       low_rank, max_iter, upper_threshold, lower_threshold, model.P).cuda(0)
+                                       low_rank, max_iter, upper_threshold, lower_threshold, model.P).to(device)
 
     model.apply(weigth_init)
     ada_classifity.apply(weigth_init)
     rms_classifity.apply(weigth_init)
     domain_discriminator.apply(weigth_init)
-    dann_loss = DomainAdversarialLoss(domain_discriminator).cuda()
+    dann_loss = DomainAdversarialLoss(domain_discriminator).to(device)
     paaL = PAA_L(parameter['num_of_class'])
     paaC = PAA_C(num_layers=1, kernel_num=(5, 5), kernel_mul=(2, 2), num_classes=parameter['num_of_class'],
                  threshold=0.95, low_rank=parameter['low_rank'], hidden_2=parameter['hidden_2'], intra_only=False)
 
-    optimizer = RMSprop(model.get_parameters() + domain_discriminator.get_parameters(), lr=1e-3, weight_decay=1e-5)
-    optimizer_ada_classifity = Adam(ada_classifity.get_parameters(), lr=0.01, weight_decay=1e-5)
-    optimizer_rms_classifity = RMSprop(rms_classifity.get_parameters(), lr=0.01, weight_decay=1e-5)
+    lr = parameter.get('lr', 1e-3)
+    head_lr = parameter.get('head_lr', lr)
+    optimizer = RMSprop(model.get_parameters() + domain_discriminator.get_parameters(), lr=lr, weight_decay=1e-5)
+    optimizer_ada_classifity = Adam(ada_classifity.get_parameters(), lr=head_lr, weight_decay=1e-5)
+    optimizer_rms_classifity = RMSprop(rms_classifity.get_parameters(), lr=head_lr, weight_decay=1e-5)
 
-
-    best_target_acc = 0.
-    best_target_acc1 = 0.
-    target_acc_list = np.zeros(max_iter)
-    target_nmi_list = np.zeros(max_iter)
     source_acc_list = np.zeros(max_iter)
     source_nmi_list = np.zeros(max_iter)
-    target_acc_list1 = np.zeros(max_iter)
-    target_nmi_list1 = np.zeros(max_iter)
     cls_loss_list = np.zeros(max_iter)
     transfer_loss_list = np.zeros(max_iter)
-
 
     ## model training and evaluation
     for epoch in range(max_iter):
@@ -469,54 +320,25 @@ def train_and_test_GAN(parameter):  ## pipeline for PR-PL model
 
         model.eval()
         with torch.no_grad():
-            source_acc, source_nmi = model.cluster_label_update(source_features.cuda(), source_labels.cuda())
-
-        # target domain evaluation
-        feature_target_f = model.fea_extrator_f(test_features.cuda())
-        ada_classifity.eval()
-        with torch.no_grad():
-            target_acc, target_nmi = ada_classifity.target_domain_evaluation(feature_target_f.cuda(),
-                                                                             test_labels.cuda())
-        rms_classifity.eval()
-        with torch.no_grad():
-            target_acc1, target_nmi1 = rms_classifity.target_domain_evaluation(feature_target_f.cuda(),
-                                                                               test_labels.cuda())
+            pred, truth = refresh_source(model, source_features.to(device), source_labels.to(device),
+                                         (ada_classifity, rms_classifity))
+            from sklearn.metrics import normalized_mutual_info_score
+            labels = model.cluster_label[pred]
+            source_acc = np.mean(labels == truth)
+            source_nmi = normalized_mutual_info_score(labels, truth)
 
         source_acc_list[epoch] = source_acc
         source_nmi_list[epoch] = source_nmi
-
-        target_acc_list[epoch] = target_acc
-        target_nmi_list[epoch] = target_nmi
-
-        target_acc_list1[epoch] = target_acc1
-        target_nmi_list1[epoch] = target_nmi1
-
         cls_loss_list[epoch] = cls_loss_sum
         transfer_loss_list[epoch] = transfer_loss_sum
 
-        best_target_acc = max(target_acc, best_target_acc)
-        best_target_acc1 = max(target_acc1, best_target_acc1)
-
         print(parameter['src_set'], ' to ', parameter['tar_set'], epoch)
         print('s_acc=', source_acc, 's_nmi=', source_nmi)
-        print('t_acc=', target_acc, 't_nmi=', target_nmi)
-        print('t_acc1=', target_acc1, 't_nmi1=', target_nmi1)
-        print('best_target_acc', best_target_acc, '     ', 'best_target_acc1', best_target_acc1)
-        print(" ")
-        #save the best model
-        if target_acc >= best_target_acc:
-            feature_target_f = model.fea_extrator_f(test_features.cuda())
-            pred_target = ada_classifity.predict(feature_target_f)
-            checkpoint(model, ada_classifity, rms_classifity, parameter['savepath'], 'save', epoch, pred_target, 0)
-        if target_acc1 >= best_target_acc1:
-            feature_target_f = model.fea_extrator_f(test_features.cuda())
-            pred_target = rms_classifity.predict(feature_target_f)
-            checkpoint(model, ada_classifity, rms_classifity, parameter['savepath'], 'save', epoch, pred_target, 1)
 
-    return best_target_acc, best_target_acc1, cls_loss_list, source_acc_list, source_nmi_list, target_acc_list, target_nmi_list, \
-           target_acc_list1, target_nmi_list1, transfer_loss_list
+        return cls_loss_list, source_acc_list, source_nmi_list, transfer_loss_list
 
 
+@torch.no_grad()
 def main(source_data,target_data,source_labels,test_labels):
     fea_extrator_trained = torch.load('model.pth')
     ada_Classifity_trained = torch.load('ada_Classifity.pth')

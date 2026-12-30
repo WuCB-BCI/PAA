@@ -20,18 +20,16 @@ class PAA_L(nn.Module):
             int(total.size(0)), int(total.size(0)), int(total.size(1)))
         L2_distance = ((total0-total1)**2).sum(2)
 
-
         if fix_sigma:
             bandwidth = fix_sigma
         else:
-            bandwidth = torch.sum(L2_distance.data) / (n_samples**2-n_samples)
-        bandwidth /= kernel_mul ** (kernel_num // 2)
+            bandwidth = torch.sum(L2_distance.detach()) / (n_samples**2-n_samples)
+        bandwidth = max(bandwidth, 1e-8) / kernel_mul ** (kernel_num // 2)
         bandwidth_list = [bandwidth * (kernel_mul**i)
                           for i in range(kernel_num)]
 
         kernel_val = [torch.exp(-L2_distance / bandwidth_temp)
                       for bandwidth_temp in bandwidth_list]
-
 
         return sum(kernel_val)
 
@@ -45,14 +43,14 @@ class PAA_L(nn.Module):
         weight_ss, weight_tt, weight_st = self.cal_weight(
             s_label, t_label, batch_size=batch_size, class_num=self.class_num)
 
-        weight_ss = torch.from_numpy(weight_ss).cuda()
-        weight_tt = torch.from_numpy(weight_tt).cuda()
-        weight_st = torch.from_numpy(weight_st).cuda()
-
+        # 修复：权重跟随输入设备；重复样本导致零带宽时也能求导。
+        weight_ss, weight_tt, weight_st = [
+            source.new_tensor(w) for w in (weight_ss, weight_tt, weight_st)]
         kernels = self.guassian_kernel(source, target,
-                                kernel_mul=self.kernel_mul, kernel_num=self.kernel_num, fix_sigma=self.fix_sigma)
-        loss = torch.Tensor([0]).cuda()
-        if torch.sum(torch.isnan(sum(kernels))):
+              kernel_mul=self.kernel_mul, kernel_num=self.kernel_num, fix_sigma=self.fix_sigma)
+        loss = source.new_zeros(1)
+
+        if torch.isnan(kernels).any():
             return loss
 
         SS = kernels[:batch_size, :batch_size]
@@ -68,20 +66,17 @@ class PAA_L(nn.Module):
         batch_size = s_label.size()[0]
         batch_size_target = t_label.size()[0]
 
-        s_sca_label = s_label.cpu().data.max(1)[1].numpy()
-        s_vec_label = s_label.cpu().data.numpy()
+        s_sca_label = s_label.detach().cpu().max(1)[1].numpy()
+        s_vec_label = s_label.detach().cpu().numpy()
         s_sum = np.sum(s_vec_label, axis=0).reshape(1, class_num)
         s_sum[s_sum == 0] = 100
         s_vec_label = s_vec_label / s_sum
 
-
-        t_sca_label = t_label.cpu().data.max(1)[1].numpy()
-        t_vec_label = t_label.cpu().data.numpy()
+        t_sca_label = t_label.detach().cpu().max(1)[1].numpy()
+        t_vec_label = t_label.detach().cpu().numpy()
         t_sum = np.sum(t_vec_label, axis=0).reshape(1, class_num)
         t_sum[t_sum == 0] = 100
         t_vec_label = t_vec_label / t_sum
-
-
 
         index = list(set(s_sca_label) & set(t_sca_label))
         mask_arr_s = np.zeros((batch_size, class_num))
@@ -106,9 +101,3 @@ class PAA_L(nn.Module):
             weight_tt = np.array([0])
             weight_st = np.array([0])
         return weight_ss.astype('float32'), weight_tt.astype('float32'), weight_st.astype('float32')
-
-
-
-
-
-

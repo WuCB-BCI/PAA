@@ -64,12 +64,12 @@ class Pairwise_Learning(nn.Module):
         self.lower_threshold = lower_threshold
 
         self.threshold = upper_threshold
-        self.cluster_label = np.zeros(num_of_class)
+        self.cluster_label = np.arange(num_of_class)  # 修复：默认恒等映射
         self.num_of_class = num_of_class
 
         self.V = nn.parameter.Parameter(torch.randn(low_rank,hidden_4), requires_grad=True)
         self.U = nn.parameter.Parameter(torch.randn(low_rank,hidden_2), requires_grad=True)
-        self.stored_mat = torch.matmul(self.V, P.T)
+        self.stored_mat = torch.matmul(self.V, P.to(self.V).T)  # 修复：构造时统一设备
 
     def forward(self, target_feature, P):
         self.stored_mat = torch.matmul(self.V, P.T)
@@ -81,19 +81,12 @@ class Pairwise_Learning(nn.Module):
     def target_domain_evaluation(self, feature_target_f, test_labels):
         self.eval()
 
-        test_logit = torch.matmul(torch.matmul(self.U, feature_target_f.T).T, self.stored_mat.cuda())
+        test_logit = torch.matmul(torch.matmul(self.U, feature_target_f.T).T, self.stored_mat.to(self.U.device))
         test_cluster = torch.nn.functional.softmax(test_logit, dim=1)
         test_cluster = np.argmax(test_cluster.cpu().detach().numpy(), axis=1)
         test_labels = np.argmax(test_labels.cpu().detach().numpy(), axis=1)
 
-        for i in range(len(self.cluster_label)):
-            samples_in_cluster_index = np.where(test_cluster == i)[0]
-            label_for_samples = test_labels[samples_in_cluster_index]
-            if len(label_for_samples) == 0:
-                self.cluster_label[i] = 0
-            else:
-                label_for_current_cluster = np.argmax(np.bincount(label_for_samples))
-                self.cluster_label[i] = label_for_current_cluster
+        # 修复：测试标签只用于评分。映射在训练结束后由源域确定。
 
         test_predict = np.zeros_like(test_labels)
         for i in range(len(self.cluster_label)):
@@ -107,7 +100,7 @@ class Pairwise_Learning(nn.Module):
 
     def visualization(self, feature_target_f, target_labels, tsne=0):
 
-        target_feature = torch.matmul(torch.matmul(self.U, feature_target_f.T).T, self.stored_mat.cuda())
+        target_feature = torch.matmul(torch.matmul(self.U, feature_target_f.T).T, self.stored_mat.to(self.U.device))
         #       target_feature=torch.nn.functional.softmax(target_feature, dim=1)
         target_feature = target_feature.cpu().detach().numpy()
         feature_target_f = feature_target_f.cpu().detach().numpy()
@@ -142,7 +135,7 @@ class Pairwise_Learning(nn.Module):
         with torch.no_grad():
             self.eval()
             #feature_target_f = self.fea_extrator_f(target)
-            test_logit = torch.matmul(torch.matmul(self.U, feature_target_f.T).T, self.stored_mat.cuda()) / 8
+            test_logit = torch.matmul(torch.matmul(self.U, feature_target_f.T).T, self.stored_mat.to(self.U.device)) / 8
             test_cluster = torch.nn.functional.softmax(test_logit, dim=1)
             test_cluster = np.argmax(test_cluster.cpu().detach().numpy(), axis=1)
 
@@ -165,7 +158,7 @@ class Pairwise_Learning(nn.Module):
         # (batch_size, num_clusters)
         features_norm = torch.norm(features, dim=1, keepdim=True)
         # (batch_size, num_clusters)
-        features = features / features_norm
+        features = features / features_norm.clamp_min(1e-12)
         # (batch_size, batch_size)
         cos_dist_matrix = torch.mm(features, features.transpose(0, 1))
         return cos_dist_matrix
@@ -229,23 +222,22 @@ class Domain_adversarial_model(nn.Module):
 
        self.U=nn.Parameter(torch.randn(low_rank,hidden_2),requires_grad=True)
        self.V=nn.Parameter(torch.randn(low_rank,hidden_4),requires_grad=True)
-       self.P=torch.randn(num_of_class,hidden_4)
+       self.register_buffer('P', torch.randn(num_of_class,hidden_4), persistent=False)  # 修复：随设备迁移
        self.stored_mat=torch.matmul(self.V,self.P.T)
        self.max_iter=max_iter
-       self.cluster_label=np.zeros(num_of_class)
+       self.cluster_label=np.arange(num_of_class)  # 修复：初始恒等映射
        self.num_of_class=num_of_class
 
    def forward(self,source,target,source_label):
        feature_source_f=self.fea_extrator_f(source)
        feature_target_f=self.fea_extrator_f(target)
 #       feature_source_g=feature_source_f
-       feature_source_g=self.fea_extrator_f(source)
+       feature_source_g=feature_source_f  # 修复：复用同一次提取的源特征
        ##torch.matmul(source_label.T,torch.ones(batch_num,num_of_class))
-
 
        ## Update P through some algebra computations for the convenice of broadcast
        self.P=torch.matmul(torch.inverse(torch.diag(source_label.sum(axis=0))+
-                                         torch.eye(self.num_of_class).cuda()),torch.matmul(source_label.T,feature_source_g))
+                                         torch.eye(self.num_of_class, device=self.U.device)),torch.matmul(source_label.T,feature_source_g))
 
 
 #       self.P=torch.matmul(torch.inverse(torch.diag(source_label.sum(axis=0))),torch.matmul(source_label.T,feature_source_g))
@@ -264,26 +256,14 @@ class Domain_adversarial_model(nn.Module):
     #compute_target_centroid
    def compute_target_centroid(self,target,target_label):
        feature_source_g=self.fea_extrator_f(target)
-       target_centroid=torch.matmul(torch.inverse(torch.diag(target_label.sum(axis=0))+torch.eye(self.num_of_class).cuda()),torch.matmul(target_label.T,feature_source_g))
+       target_centroid=torch.matmul(torch.inverse(torch.diag(target_label.sum(axis=0))+torch.eye(self.num_of_class, device=self.U.device)),torch.matmul(target_label.T,feature_source_g))
        return target_centroid
 
    def cluster_label_update(self,source_features,source_labels):
        self.eval()
-       feature_target_f=self.fea_extrator_f(source_features)
-       source_logit=torch.matmul(torch.matmul(self.U,feature_target_f.T).T,self.stored_mat.cuda())
-       source_cluster=np.argmax(torch.nn.functional.softmax(source_logit, dim=1).cpu().detach().numpy(),axis=1)
-       source_labels=np.argmax(source_labels.cpu().detach().numpy(),axis=1)
-       for i in range(len(self.cluster_label)):
-
-           samples_in_cluster_index=np.where(source_cluster==i)[0]
-           label_for_samples=source_labels[samples_in_cluster_index]
-           if len(label_for_samples)==0:
-              self.cluster_label[i]=0
-           else:
-              label_for_current_cluster=np.argmax(np.bincount(label_for_samples))
-              self.cluster_label[i]=label_for_current_cluster
-
-
+       # 修复：使用完整源域刷新原型，避免最后一批的缓存偏差，不生成 N×N 矩阵。
+       from paa_utils import refresh_source
+       source_cluster, source_labels = refresh_source(self, source_features, source_labels)
        source_predict=np.zeros_like(source_labels)
        for i in range(len(self.cluster_label)):
            cluster_index=np.where(source_cluster==i)[0]
@@ -302,12 +282,10 @@ class Domain_adversarial_model(nn.Module):
         # (batch_size, num_clusters)
         features_norm = torch.norm(features, dim=1, keepdim=True)
         # (batch_size, num_clusters)
-        features = features / features_norm
+        features = features / features_norm.clamp_min(1e-12)
         # (batch_size, batch_size)
         cos_dist_matrix = torch.mm(features, features.transpose(0, 1))
         return cos_dist_matrix
-
-
 
    def get_parameters(self) -> List[Dict]:
        params = [
@@ -316,5 +294,4 @@ class Domain_adversarial_model(nn.Module):
             {"params": self.U, "lr_mult": 1},
             {"params": self.V, "lr_mult": 1},
                 ]
-       return params  
-
+       return params
