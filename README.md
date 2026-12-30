@@ -1,5 +1,5 @@
 # Boundary-Aware Prototype-driven Adversarial Alignment for Cross-Corpus EEG Emotion Recognition (+++The code is not final, we will update it soon+++)
-*   A Pytorch implementation of our under reviewed paper "Boundary-Aware Prototype-driven Adversarial Alignment for Cross-Corpus EEG Emotion Recognition".
+###   Guangli Li, [Canbiao Wu](https://github.com/WuCB-BCI ""), Na Tian, Li Zhang* , and Zhen Liang*
 # Installation
 *   Python 3.8
 *   Pytorch 2.0.0
@@ -8,11 +8,25 @@
 *   Numpy 1.24.3
 *   Scikit-learn 0.22.1
 *   scipy 1.5.2 
-*   GPU NVIDA GeForce RTX 3090
+*   GPU NVIDA GeForce RTX 3090/4090
+### Model Training
+<p align="center">
+  <img src="./Figure/Fig1.png" width="800">
+</p>
+
+### Model Inference
+<p align="center">
+  <img src="./Figure/Fig2.png" width="800">
+</p>
+
 # Databases
-*   [SEED](https://bcmi.sjtu.edu.cn/~seed/index.html ""), [SEED-IV](https://bcmi.sjtu.edu.cn/~seed/seed-iv.html ""), [SEED-V](https://bcmi.sjtu.edu.cn/~seed/seed-v.html ""), [MDD](https://figshare.com/articles/dataset/EEG_Data_New/4244171/1 "") 
+*   [SEED](https://bcmi.sjtu.edu.cn/~seed/index.html "")
+*   [SEED-IV](https://bcmi.sjtu.edu.cn/~seed/seed-iv.html "")
+*   [SEED-V](https://bcmi.sjtu.edu.cn/~seed/seed-v.html "")
+*   [MDD](https://figshare.com/articles/dataset/EEG_Data_New/4244171/1 "") 
 # Training
 *   Data Process Module: DataProcess.py
+*   Data process pipeline: paa_utils.py
 *   Basic architecture definition file: PAA_Basic_Architecture.py
 *   Implementation of domain adversarial training: adversarial.py
 *   PAA_L definition file: PAA_L.py
