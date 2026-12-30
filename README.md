@@ -20,6 +20,5 @@
 *   Pipeline of the PAA_L and PAA_C: Operation_PAAL_PAAC.py
 *   PAA_M definition file: PAA_M.py
 *   Pipeline of the PAA_M : Operation_PAA_M.py
-*   Trained model in PAA_M (source domain: SEED,target domain: SEED_V): model.pth, Classifity_1.pth and Classifity_1.pth
 # Usage
 *   Run the main function in the Operation_PAAL_PAAC.py or Operation_PAA_M.py
