@@ -9,12 +9,12 @@
 *   Scikit-learn 0.22.1
 *   scipy 1.5.2 
 *   GPU NVIDA GeForce RTX 3090/4090
-### Model Training
+### Feature Alignment
 <p align="center">
   <img src="./Figure/Fig1.png" width="800">
 </p>
 
-### Model Inference
+### Model Framework
 <p align="center">
   <img src="./Figure/Fig2.png" width="800">
 </p>
